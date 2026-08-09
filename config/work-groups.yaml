@@ -1,0 +1,19 @@
+profiles:
+  ib:
+    label: Island Bookings
+    description: Work-related WhatsApp groups for IB development and support
+    groups:
+      - slug: work-ib
+        name: Work IB
+        jid: 31639790489-1485177785@g.us
+
+      - slug: seudamgo-api
+        name: Seudamgo - API
+
+      - slug: portal-questions
+        name: Island Bookings portal questions
+        jid: 120363386955706361@g.us
+
+      - slug: calendar-api
+        name: Calender API getaway
+        jid: 120363400000605481@g.us

@@ -1,0 +1,32 @@
+# Ignore database and store files
+store/
+*.db
+*.db-shm
+*.db-wal
+
+# Ignore Git files
+.git/
+.gitignore
+
+# Ignore IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Ignore build artifacts
+whatsapp-bridge
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Ignore OS files
+.DS_Store
+Thumbs.db
+
+# Ignore documentation
+README.md
+LICENSE
+*.md

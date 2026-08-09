@@ -1,0 +1,117 @@
+version: '3.8'
+
+services:
+  # WhatsApp Bridge - Go service that connects to WhatsApp Web API
+  whatsapp-bridge:
+    build:
+      context: ./whatsapp-bridge
+      dockerfile: Dockerfile
+    container_name: whatsapp-bridge
+    restart: unless-stopped
+    ports:
+      # Expose the REST API port for debugging and access from host
+      - "8085:8080"
+    volumes:
+      # Persistent storage for WhatsApp session and messages database
+      - whatsapp-store:/app/store
+    networks:
+      - whatsapp-network
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "-O", "/dev/null", "http://localhost:8080/api/auth-whatsapp/status"]
+      interval: 30s
+      timeout: 3s
+      start_period: 10s
+      retries: 3
+    environment:
+      # Set timezone (optional)
+      - TZ=UTC
+
+  # MCP Server - Python service that provides MCP tools for Claude
+  mcp-server:
+    build:
+      context: ./whatsapp-mcp-server
+      dockerfile: Dockerfile
+    container_name: whatsapp-mcp-server
+    restart: unless-stopped
+    depends_on:
+      whatsapp-bridge:
+        condition: service_healthy
+    volumes:
+      # Mount the same store volume to access the messages database (read-only)
+      - whatsapp-store:/app/store:ro
+    networks:
+      - whatsapp-network
+    environment:
+      # Configure the MCP server to connect to the bridge
+      - WHATSAPP_API_BASE_URL=http://whatsapp-bridge:8080/api
+      - MESSAGES_DB_PATH=/app/store/messages.db
+      - PYTHONUNBUFFERED=1
+      - TZ=UTC
+    stdin_open: true
+    tty: true
+
+  # WhatsApp Bridge (Berjan) - Second phone instance
+  whatsapp-bridge-berjan:
+    build:
+      context: ./whatsapp-bridge
+      dockerfile: Dockerfile
+    container_name: whatsapp-bridge-berjan
+    restart: unless-stopped
+    ports:
+      # Expose on different port to avoid conflicts
+      - "8090:8080"
+    volumes:
+      # Separate persistent storage for Berjan's WhatsApp session
+      - whatsapp-store-berjan:/app/store
+      # Work group configuration for IB-related endpoints
+      - ./config/work-groups.yaml:/app/config/work-groups.yaml:ro
+    networks:
+      - whatsapp-network
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "-O", "/dev/null", "http://localhost:8080/api/auth-whatsapp/status"]
+      interval: 30s
+      timeout: 3s
+      start_period: 10s
+      retries: 3
+    environment:
+      - TZ=UTC
+      - WORK_GROUPS_CONFIG=/app/config/work-groups.yaml
+
+  # MCP Server (Berjan) - Python service for Berjan's WhatsApp
+  mcp-server-berjan:
+    build:
+      context: ./whatsapp-mcp-server
+      dockerfile: Dockerfile
+    container_name: whatsapp-mcp-server-berjan
+    restart: unless-stopped
+    depends_on:
+      whatsapp-bridge-berjan:
+        condition: service_healthy
+    volumes:
+      # Mount Berjan's store volume (read-only)
+      - whatsapp-store-berjan:/app/store:ro
+    networks:
+      - whatsapp-network
+    environment:
+      # Configure to connect to Berjan's bridge
+      - WHATSAPP_API_BASE_URL=http://whatsapp-bridge-berjan:8080/api
+      - MESSAGES_DB_PATH=/app/store/messages.db
+      - PYTHONUNBUFFERED=1
+      - TZ=UTC
+    stdin_open: true
+    tty: true
+
+# Define networks
+networks:
+  whatsapp-network:
+    driver: bridge
+    name: whatsapp-network
+
+# Define volumes for persistent data
+volumes:
+  whatsapp-store:
+    name: whatsapp-store
+    driver: local
+  whatsapp-store-berjan:
+    name: whatsapp-store-berjan
+    driver: local

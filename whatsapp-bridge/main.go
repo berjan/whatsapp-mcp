@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/binary"
@@ -13,23 +14,120 @@ import (
 	"os/signal"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/mdp/qrterminal"
-
-	"bytes"
+	qrcode "github.com/skip2/go-qrcode"
 
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/proto/waCompanionReg"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
 )
+
+// AuthState holds the current authentication state for web UI
+type AuthState struct {
+	mu            sync.RWMutex
+	qrCode        string
+	qrGeneratedAt time.Time
+	authenticated bool
+}
+
+// Global auth state
+var authState = &AuthState{}
+var appLogger waLog.Logger
+var qrPairingMu sync.Mutex
+
+func startQRPairing(client *whatsmeow.Client, logger waLog.Logger) {
+	if client == nil {
+		return
+	}
+
+	qrPairingMu.Lock()
+	defer qrPairingMu.Unlock()
+
+	if client.IsConnected() {
+		client.Disconnect()
+	}
+
+	qrChan, _ := client.GetQRChannel(context.Background())
+	if err := client.Connect(); err != nil {
+		logger.Errorf("Failed to connect for QR pairing: %v", err)
+		return
+	}
+
+	go func() {
+		for evt := range qrChan {
+			switch evt.Event {
+			case "code":
+				authState.SetQRCode(evt.Code)
+				fmt.Println("\nScan this QR code with your WhatsApp app:")
+				fmt.Println("Or open http://localhost:8080/auth-whatsapp in your browser")
+				qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
+			case "success":
+				authState.SetAuthenticated()
+				return
+			case "err-client-outdated":
+				logger.Errorf("WhatsApp client outdated - rebuild with latest whatsmeow")
+				authState.SetUnauthenticated()
+				return
+			}
+		}
+	}()
+}
+
+// SetQRCode updates the current QR code (thread-safe)
+func (a *AuthState) SetQRCode(code string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.qrCode = code
+	a.qrGeneratedAt = time.Now()
+	a.authenticated = false
+}
+
+// SetAuthenticated marks authentication as complete (thread-safe)
+func (a *AuthState) SetAuthenticated() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.authenticated = true
+	a.qrCode = ""
+}
+
+// SetUnauthenticated clears authentication state (thread-safe)
+func (a *AuthState) SetUnauthenticated() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.authenticated = false
+	a.qrCode = ""
+}
+
+// GetState returns the current state (thread-safe)
+func (a *AuthState) GetState() (qrCode string, authenticated bool) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.qrCode, a.authenticated
+}
+
+// GetQRAge returns the age of the current QR code in seconds (thread-safe)
+func (a *AuthState) GetQRAge() int {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.qrCode == "" || a.qrGeneratedAt.IsZero() {
+		return 0
+	}
+	return int(time.Since(a.qrGeneratedAt).Seconds())
+}
 
 // Message represents a chat message for our client
 type Message struct {
@@ -172,6 +270,232 @@ func (store *MessageStore) GetChats() (map[string]time.Time, error) {
 	return chats, nil
 }
 
+// GetAllMessagesWithPagination retrieves paginated messages from all chats
+func (store *MessageStore) GetAllMessagesWithPagination(page, limit int) ([]MessageListItem, int, error) {
+	// Calculate offset
+	offset := (page - 1) * limit
+
+	// Get total count
+	var total int
+	err := store.db.QueryRow("SELECT COUNT(*) FROM messages").Scan(&total)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	// Get paginated messages with chat names
+	query := `
+		SELECT
+			m.id,
+			m.chat_jid,
+			COALESCE(c.name, m.chat_jid) as chat_name,
+			m.sender,
+			m.content,
+			m.timestamp,
+			m.is_from_me,
+			COALESCE(m.media_type, '') as media_type,
+			COALESCE(m.filename, '') as filename
+		FROM messages m
+		LEFT JOIN chats c ON m.chat_jid = c.jid
+		ORDER BY m.timestamp DESC
+		LIMIT ? OFFSET ?
+	`
+
+	rows, err := store.db.Query(query, limit, offset)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+
+	var messages []MessageListItem
+	for rows.Next() {
+		var msg MessageListItem
+		err := rows.Scan(
+			&msg.ID,
+			&msg.ChatJID,
+			&msg.ChatName,
+			&msg.Sender,
+			&msg.Content,
+			&msg.Timestamp,
+			&msg.IsFromMe,
+			&msg.MediaType,
+			&msg.Filename,
+		)
+		if err != nil {
+			return nil, 0, err
+		}
+		messages = append(messages, msg)
+	}
+
+	return messages, total, nil
+}
+
+// GetMessageDetail retrieves detailed information about a specific message
+func (store *MessageStore) GetMessageDetail(messageID, chatJID string) (*MessageDetailResponse, error) {
+	query := `
+		SELECT
+			m.id,
+			m.chat_jid,
+			COALESCE(c.name, m.chat_jid) as chat_name,
+			m.sender,
+			m.content,
+			m.timestamp,
+			m.is_from_me,
+			COALESCE(m.media_type, '') as media_type,
+			COALESCE(m.filename, '') as filename,
+			COALESCE(m.url, '') as url,
+			m.media_key,
+			m.file_sha256,
+			m.file_enc_sha256,
+			m.file_length
+		FROM messages m
+		LEFT JOIN chats c ON m.chat_jid = c.jid
+		WHERE m.id = ? AND m.chat_jid = ?
+	`
+
+	var detail MessageDetailResponse
+	var mediaKey, fileSHA256, fileEncSHA256 []byte
+	var fileLength uint64
+	var url string
+
+	err := store.db.QueryRow(query, messageID, chatJID).Scan(
+		&detail.ID,
+		&detail.ChatJID,
+		&detail.ChatName,
+		&detail.Sender,
+		&detail.Content,
+		&detail.Timestamp,
+		&detail.IsFromMe,
+		&detail.MediaType,
+		&detail.Filename,
+		&url,
+		&mediaKey,
+		&fileSHA256,
+		&fileEncSHA256,
+		&fileLength,
+	)
+
+	if err != nil {
+		return nil, err
+	}
+
+	detail.Success = true
+	detail.MediaURL = url
+
+	// Determine chat type
+	if strings.Contains(chatJID, "@g.us") {
+		detail.ChatType = "group"
+	} else {
+		detail.ChatType = "individual"
+	}
+
+	// Check if media file is downloaded
+	if detail.MediaType != "" && detail.Filename != "" {
+		chatDir := fmt.Sprintf("store/%s", strings.ReplaceAll(chatJID, ":", "_"))
+		localPath := fmt.Sprintf("%s/%s", chatDir, detail.Filename)
+
+		if absPath, err := filepath.Abs(localPath); err == nil {
+			if _, err := os.Stat(localPath); err == nil {
+				detail.IsDownloaded = true
+				detail.LocalPath = absPath
+			}
+		}
+	}
+
+	return &detail, nil
+}
+
+// GetChatInfo retrieves information about a chat
+func (store *MessageStore) GetChatInfo(chatJID string) (string, error) {
+	var name string
+	err := store.db.QueryRow("SELECT name FROM chats WHERE jid = ?", chatJID).Scan(&name)
+	if err != nil {
+		return "", err
+	}
+	return name, nil
+}
+
+// GetContactMessageStats retrieves message statistics for a specific contact
+func (store *MessageStore) GetContactMessageStats(contactJID string) (ContactMessageStats, error) {
+	var stats ContactMessageStats
+
+	// Get total, sent, and received message counts, plus last message time
+	query := `
+		SELECT
+			COUNT(*) as total,
+			SUM(CASE WHEN is_from_me = 1 THEN 1 ELSE 0 END) as sent,
+			SUM(CASE WHEN is_from_me = 0 THEN 1 ELSE 0 END) as received,
+			MAX(timestamp) as last_message
+		FROM messages
+		WHERE chat_jid = ?
+	`
+
+	var lastMessagePtr *time.Time
+	err := store.db.QueryRow(query, contactJID).Scan(
+		&stats.TotalMessages,
+		&stats.SentMessages,
+		&stats.ReceivedMessages,
+		&lastMessagePtr,
+	)
+
+	if err != nil {
+		return stats, err
+	}
+
+	if lastMessagePtr != nil {
+		stats.LastMessageTime = *lastMessagePtr
+	}
+
+	return stats, nil
+}
+
+// GetAllContactStats retrieves message statistics for all contacts efficiently
+func (store *MessageStore) GetAllContactStats() (map[string]ContactMessageStats, error) {
+	statsMap := make(map[string]ContactMessageStats)
+
+	query := `
+		SELECT
+			chat_jid,
+			COUNT(*) as total,
+			SUM(CASE WHEN is_from_me = 1 THEN 1 ELSE 0 END) as sent,
+			SUM(CASE WHEN is_from_me = 0 THEN 1 ELSE 0 END) as received,
+			MAX(timestamp) as last_message
+		FROM messages
+		GROUP BY chat_jid
+	`
+
+	rows, err := store.db.Query(query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var chatJID string
+		var stats ContactMessageStats
+		var lastMessagePtr *time.Time
+
+		err := rows.Scan(
+			&chatJID,
+			&stats.TotalMessages,
+			&stats.SentMessages,
+			&stats.ReceivedMessages,
+			&lastMessagePtr,
+		)
+
+		if err != nil {
+			continue
+		}
+
+		if lastMessagePtr != nil {
+			stats.LastMessageTime = *lastMessagePtr
+		}
+
+		statsMap[chatJID] = stats
+	}
+
+	return statsMap, nil
+}
+
 // Extract text content from a message
 func extractTextContent(msg *waProto.Message) string {
 	if msg == nil {
@@ -200,6 +524,93 @@ type SendMessageRequest struct {
 	Recipient string `json:"recipient"`
 	Message   string `json:"message"`
 	MediaPath string `json:"media_path,omitempty"`
+}
+
+// MessageListItem represents a message in the list response
+type MessageListItem struct {
+	ID          string    `json:"id"`
+	ChatJID     string    `json:"chat_jid"`
+	ChatName    string    `json:"chat_name"`
+	Sender      string    `json:"sender"`
+	Content     string    `json:"content"`
+	Timestamp   time.Time `json:"timestamp"`
+	IsFromMe    bool      `json:"is_from_me"`
+	MediaType   string    `json:"media_type,omitempty"`
+	Filename    string    `json:"filename,omitempty"`
+}
+
+// PaginationMetadata represents pagination information
+type PaginationMetadata struct {
+	Page       int `json:"page"`
+	Limit      int `json:"limit"`
+	Total      int `json:"total"`
+	TotalPages int `json:"total_pages"`
+}
+
+// MessageListResponse represents the response for the message list API
+type MessageListResponse struct {
+	Success    bool                 `json:"success"`
+	Messages   []MessageListItem    `json:"messages"`
+	Pagination PaginationMetadata   `json:"pagination"`
+}
+
+// MessageDetailResponse represents the detailed response for a single message
+type MessageDetailResponse struct {
+	Success         bool      `json:"success"`
+	Message         string    `json:"message,omitempty"`
+	ID              string    `json:"id,omitempty"`
+	ChatJID         string    `json:"chat_jid,omitempty"`
+	ChatName        string    `json:"chat_name,omitempty"`
+	ChatType        string    `json:"chat_type,omitempty"`
+	Sender          string    `json:"sender,omitempty"`
+	SenderName      string    `json:"sender_name,omitempty"`
+	Content         string    `json:"content,omitempty"`
+	Timestamp       time.Time `json:"timestamp,omitempty"`
+	IsFromMe        bool      `json:"is_from_me"`
+	MediaType       string    `json:"media_type,omitempty"`
+	Filename        string    `json:"filename,omitempty"`
+	MediaURL        string    `json:"media_url,omitempty"`
+	IsDownloaded    bool      `json:"is_downloaded"`
+	LocalPath       string    `json:"local_path,omitempty"`
+}
+
+// ContactMessageStats represents message statistics for a contact
+type ContactMessageStats struct {
+	TotalMessages    int       `json:"total_messages"`
+	SentMessages     int       `json:"sent_messages"`
+	ReceivedMessages int       `json:"received_messages"`
+	LastMessageTime  time.Time `json:"last_message_time,omitempty"`
+}
+
+// ContactListItem represents a contact in the list response
+type ContactListItem struct {
+	JID          string              `json:"jid"`
+	PhoneNumber  string              `json:"phone_number"`
+	FullName     string              `json:"full_name"`
+	FirstName    string              `json:"first_name,omitempty"`
+	PushName     string              `json:"push_name,omitempty"`
+	BusinessName string              `json:"business_name,omitempty"`
+	MessageStats ContactMessageStats `json:"message_stats"`
+}
+
+// ContactListResponse represents the response for the contacts list API
+type ContactListResponse struct {
+	Success    bool                `json:"success"`
+	Contacts   []ContactListItem   `json:"contacts"`
+	Pagination PaginationMetadata  `json:"pagination"`
+}
+
+// ContactDetailResponse represents the detailed response for a single contact
+type ContactDetailResponse struct {
+	Success      bool                `json:"success"`
+	Message      string              `json:"message,omitempty"`
+	JID          string              `json:"jid,omitempty"`
+	PhoneNumber  string              `json:"phone_number,omitempty"`
+	FullName     string              `json:"full_name,omitempty"`
+	FirstName    string              `json:"first_name,omitempty"`
+	PushName     string              `json:"push_name,omitempty"`
+	BusinessName string              `json:"business_name,omitempty"`
+	MessageStats ContactMessageStats `json:"message_stats"`
 }
 
 // Function to send a WhatsApp message
@@ -482,6 +893,7 @@ type DownloadMediaResponse struct {
 	Message  string `json:"message"`
 	Filename string `json:"filename,omitempty"`
 	Path     string `json:"path,omitempty"`
+	MediaURL string `json:"media_url,omitempty"`
 }
 
 // Store additional media info in the database
@@ -641,7 +1053,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	}
 
 	// Download the media using whatsmeow client
-	mediaData, err := client.Download(downloader)
+	mediaData, err := client.Download(context.Background(), downloader)
 	if err != nil {
 		return false, "", "", "", fmt.Errorf("failed to download media: %v", err)
 	}
@@ -675,8 +1087,320 @@ func extractDirectPathFromURL(url string) string {
 	return "/" + pathPart
 }
 
+// getAllContactsWithStats fetches all contacts from WhatsApp and enriches them with message statistics
+func getAllContactsWithStats(client *whatsmeow.Client, messageStore *MessageStore) ([]ContactListItem, error) {
+	if client == nil || client.Store == nil || client.Store.ID == nil {
+		return nil, fmt.Errorf("not connected to WhatsApp")
+	}
+
+	// Get all contacts from WhatsApp
+	contacts, err := client.Store.Contacts.GetAllContacts(context.Background())
+	if err != nil {
+		return nil, fmt.Errorf("failed to get contacts: %v", err)
+	}
+
+	// Get all contact stats from database in one query (efficient)
+	statsMap, err := messageStore.GetAllContactStats()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get contact stats: %v", err)
+	}
+
+	// Build contact list
+	var contactList []ContactListItem
+	for jid, contact := range contacts {
+		// Skip groups from contacts list (they have @g.us in JID)
+		if strings.Contains(jid.String(), "@g.us") {
+			continue
+		}
+
+		item := ContactListItem{
+			JID:          jid.String(),
+			PhoneNumber:  jid.User,
+			FullName:     contact.FullName,
+			FirstName:    contact.FirstName,
+			PushName:     contact.PushName,
+			BusinessName: contact.BusinessName,
+		}
+
+		// Add message stats if available
+		if stats, ok := statsMap[jid.String()]; ok {
+			item.MessageStats = stats
+		}
+
+		contactList = append(contactList, item)
+	}
+
+	return contactList, nil
+}
+
+// filterContacts applies search filter to contacts
+func filterContacts(contacts []ContactListItem, search string) []ContactListItem {
+	if search == "" {
+		return contacts
+	}
+
+	search = strings.ToLower(search)
+	var filtered []ContactListItem
+
+	for _, contact := range contacts {
+		// Search in full name, first name, push name, or phone number
+		if strings.Contains(strings.ToLower(contact.FullName), search) ||
+			strings.Contains(strings.ToLower(contact.FirstName), search) ||
+			strings.Contains(strings.ToLower(contact.PushName), search) ||
+			strings.Contains(contact.PhoneNumber, search) {
+			filtered = append(filtered, contact)
+		}
+	}
+
+	return filtered
+}
+
+// filterContactsByPhone applies phone number filter to contacts
+func filterContactsByPhone(contacts []ContactListItem, phone string) []ContactListItem {
+	if phone == "" {
+		return contacts
+	}
+
+	phone = strings.ToLower(phone)
+	var filtered []ContactListItem
+
+	for _, contact := range contacts {
+		// Search only in phone number field
+		if strings.Contains(strings.ToLower(contact.PhoneNumber), phone) {
+			filtered = append(filtered, contact)
+		}
+	}
+
+	return filtered
+}
+
+// sortContacts sorts contacts based on the specified criteria
+func sortContacts(contacts []ContactListItem, sortBy string, sortOrder string) {
+	switch sortBy {
+	case "name":
+		if sortOrder == "desc" {
+			// Sort by name descending
+			for i := 0; i < len(contacts); i++ {
+				for j := i + 1; j < len(contacts); j++ {
+					name1 := contacts[i].FullName
+					if name1 == "" {
+						name1 = contacts[i].PhoneNumber
+					}
+					name2 := contacts[j].FullName
+					if name2 == "" {
+						name2 = contacts[j].PhoneNumber
+					}
+					if strings.ToLower(name1) < strings.ToLower(name2) {
+						contacts[i], contacts[j] = contacts[j], contacts[i]
+					}
+				}
+			}
+		} else {
+			// Sort by name ascending (default)
+			for i := 0; i < len(contacts); i++ {
+				for j := i + 1; j < len(contacts); j++ {
+					name1 := contacts[i].FullName
+					if name1 == "" {
+						name1 = contacts[i].PhoneNumber
+					}
+					name2 := contacts[j].FullName
+					if name2 == "" {
+						name2 = contacts[j].PhoneNumber
+					}
+					if strings.ToLower(name1) > strings.ToLower(name2) {
+						contacts[i], contacts[j] = contacts[j], contacts[i]
+					}
+				}
+			}
+		}
+	case "last_message":
+		if sortOrder == "asc" {
+			// Sort by last message time ascending
+			for i := 0; i < len(contacts); i++ {
+				for j := i + 1; j < len(contacts); j++ {
+					if contacts[i].MessageStats.LastMessageTime.After(contacts[j].MessageStats.LastMessageTime) {
+						contacts[i], contacts[j] = contacts[j], contacts[i]
+					}
+				}
+			}
+		} else {
+			// Sort by last message time descending (default for time)
+			for i := 0; i < len(contacts); i++ {
+				for j := i + 1; j < len(contacts); j++ {
+					if contacts[i].MessageStats.LastMessageTime.Before(contacts[j].MessageStats.LastMessageTime) {
+						contacts[i], contacts[j] = contacts[j], contacts[i]
+					}
+				}
+			}
+		}
+	case "message_count":
+		if sortOrder == "asc" {
+			// Sort by message count ascending
+			for i := 0; i < len(contacts); i++ {
+				for j := i + 1; j < len(contacts); j++ {
+					if contacts[i].MessageStats.TotalMessages > contacts[j].MessageStats.TotalMessages {
+						contacts[i], contacts[j] = contacts[j], contacts[i]
+					}
+				}
+			}
+		} else {
+			// Sort by message count descending (default for count)
+			for i := 0; i < len(contacts); i++ {
+				for j := i + 1; j < len(contacts); j++ {
+					if contacts[i].MessageStats.TotalMessages < contacts[j].MessageStats.TotalMessages {
+						contacts[i], contacts[j] = contacts[j], contacts[i]
+					}
+				}
+			}
+		}
+	}
+}
+
+// paginateContacts applies pagination to contacts
+func paginateContacts(contacts []ContactListItem, page, limit int) []ContactListItem {
+	total := len(contacts)
+	start := (page - 1) * limit
+	end := start + limit
+
+	if start >= total {
+		return []ContactListItem{}
+	}
+
+	if end > total {
+		end = total
+	}
+
+	return contacts[start:end]
+}
+
+// APIEndpoint represents an API endpoint with its documentation
+type APIEndpoint struct {
+	Path        string            `json:"path"`
+	Method      string            `json:"method"`
+	Description string            `json:"description"`
+	Parameters  map[string]string `json:"parameters,omitempty"`
+}
+
 // Start a REST API server to expose the WhatsApp client functionality
 func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int) {
+	// API Discovery endpoint
+	http.HandleFunc("/api", func(w http.ResponseWriter, r *http.Request) {
+		// Only handle exact /api path, not sub-paths
+		if r.URL.Path != "/api" && r.URL.Path != "/api/" {
+			http.NotFound(w, r)
+			return
+		}
+
+		endpoints := []APIEndpoint{
+			{
+				Path:        "/api",
+				Method:      "GET",
+				Description: "API discovery endpoint - lists all available endpoints",
+			},
+			{
+				Path:        "/api/send",
+				Method:      "POST",
+				Description: "Send a WhatsApp message or media",
+				Parameters: map[string]string{
+					"recipient":  "WhatsApp JID of the recipient (required)",
+					"message":    "Text message to send (required if no media_path)",
+					"media_path": "Local file path to media file (optional)",
+				},
+			},
+			{
+				Path:        "/api/download",
+				Method:      "POST",
+				Description: "Download media from a WhatsApp message",
+				Parameters: map[string]string{
+					"message_id": "ID of the message containing media (required)",
+					"chat_jid":   "WhatsApp JID of the chat (required)",
+				},
+			},
+			{
+				Path:        "/api/media/{chat_jid}/{filename}",
+				Method:      "GET",
+				Description: "Serve downloaded media files via HTTP",
+				Parameters: map[string]string{
+					"chat_jid": "WhatsApp JID of the chat (in URL path)",
+					"filename": "Name of the media file (in URL path)",
+				},
+			},
+			{
+				Path:        "/api/messages",
+				Method:      "GET",
+				Description: "List messages with pagination and optional filtering",
+				Parameters: map[string]string{
+					"page":     "Page number (default: 1)",
+					"limit":    "Items per page, max 100 (default: 50)",
+					"chat_jid": "Filter by chat JID (optional)",
+					"since":    "ISO-8601 timestamp filter (optional)",
+					"before":   "ISO-8601 timestamp filter (optional)",
+					"q":        "Search message content (optional)",
+				},
+			},
+			{
+				Path:        "/api/message",
+				Method:      "GET",
+				Description: "Get details of a specific message",
+				Parameters: map[string]string{
+					"id":       "Message ID (required)",
+					"chat_jid": "Chat JID (required)",
+				},
+			},
+			{
+				Path:        "/api/contacts",
+				Method:      "GET",
+				Description: "List all WhatsApp contacts",
+			},
+			{
+				Path:        "/api/contact",
+				Method:      "GET",
+				Description: "Get details of a specific contact",
+				Parameters: map[string]string{
+					"jid": "WhatsApp JID of the contact (required)",
+				},
+			},
+			{
+				Path:        "/api/sync-history",
+				Method:      "POST",
+				Description: "Sync message history from WhatsApp",
+				Parameters: map[string]string{
+					"chat_jid": "Chat JID to sync (required)",
+					"count":    "Number of messages to sync (default: 100)",
+				},
+			},
+			{
+				Path:        "/api/auth-whatsapp/status",
+				Method:      "GET",
+				Description: "Get WhatsApp authentication status",
+			},
+			{
+				Path:        "/api/auth-whatsapp/qr.png",
+				Method:      "GET",
+				Description: "Get QR code image for WhatsApp authentication",
+			},
+			{
+				Path:        "/api/auth-whatsapp/refresh",
+				Method:      "POST",
+				Description: "Refresh WhatsApp authentication QR code",
+			},
+			{
+				Path:        "/auth-whatsapp",
+				Method:      "GET",
+				Description: "Web UI for WhatsApp authentication",
+			},
+		}
+
+		endpoints = append(endpoints, workGroupDiscoveryEndpoints()...)
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"success":   true,
+			"version":   "1.0.0",
+			"endpoints": endpoints,
+		})
+	})
+
 	// Handler for sending messages
 	http.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
@@ -765,14 +1489,869 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			return
 		}
 
+		// Construct the media URL
+		mediaURL := fmt.Sprintf("/api/media/%s/%s", req.ChatJID, filename)
+
 		// Send successful response
 		json.NewEncoder(w).Encode(DownloadMediaResponse{
 			Success:  true,
 			Message:  fmt.Sprintf("Successfully downloaded %s media", mediaType),
 			Filename: filename,
 			Path:     path,
+			MediaURL: mediaURL,
 		})
 	})
+
+	// Handler for serving media files
+	http.HandleFunc("/api/media/", func(w http.ResponseWriter, r *http.Request) {
+		// Only allow GET requests
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		// Extract the path after /api/media/
+		// Expected format: /api/media/{chat_jid}/{filename}
+		pathParts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/media/"), "/")
+
+		if len(pathParts) < 2 {
+			http.Error(w, "Invalid media path. Expected format: /api/media/{chat_jid}/{filename}", http.StatusBadRequest)
+			return
+		}
+
+		chatJID := pathParts[0]
+		filename := strings.Join(pathParts[1:], "/")
+
+		// Validate inputs to prevent directory traversal
+		if strings.Contains(chatJID, "..") || strings.Contains(filename, "..") {
+			http.Error(w, "Invalid path", http.StatusBadRequest)
+			return
+		}
+
+		// Construct the file path
+		chatDir := fmt.Sprintf("store/%s", strings.ReplaceAll(chatJID, ":", "_"))
+		filePath := filepath.Join(chatDir, filename)
+
+		// Get absolute path and verify it's within the store directory
+		absPath, err := filepath.Abs(filePath)
+		if err != nil {
+			http.Error(w, "Invalid file path", http.StatusBadRequest)
+			return
+		}
+
+		storeDir, err := filepath.Abs("store")
+		if err != nil {
+			http.Error(w, "Internal server error", http.StatusInternalServerError)
+			return
+		}
+
+		// Security check: ensure the resolved path is within the store directory
+		if !strings.HasPrefix(absPath, storeDir) {
+			http.Error(w, "Access denied", http.StatusForbidden)
+			return
+		}
+
+		// Check if file exists
+		if _, err := os.Stat(filePath); os.IsNotExist(err) {
+			http.Error(w, "Media file not found. You may need to download it first using /api/download", http.StatusNotFound)
+			return
+		}
+
+		// Determine MIME type based on file extension
+		ext := strings.ToLower(filepath.Ext(filename))
+		mimeType := "application/octet-stream" // default
+
+		switch ext {
+		case ".jpg", ".jpeg":
+			mimeType = "image/jpeg"
+		case ".png":
+			mimeType = "image/png"
+		case ".gif":
+			mimeType = "image/gif"
+		case ".webp":
+			mimeType = "image/webp"
+		case ".mp4":
+			mimeType = "video/mp4"
+		case ".webm":
+			mimeType = "video/webm"
+		case ".ogg":
+			mimeType = "audio/ogg"
+		case ".mp3":
+			mimeType = "audio/mpeg"
+		case ".opus":
+			mimeType = "audio/opus"
+		case ".pdf":
+			mimeType = "application/pdf"
+		case ".doc":
+			mimeType = "application/msword"
+		case ".docx":
+			mimeType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+		}
+
+		// Set headers
+		w.Header().Set("Content-Type", mimeType)
+		w.Header().Set("Content-Disposition", fmt.Sprintf("inline; filename=\"%s\"", filename))
+
+		// Serve the file
+		http.ServeFile(w, r, filePath)
+	})
+
+	// Handler for listing messages with pagination
+	http.HandleFunc("/api/messages", func(w http.ResponseWriter, r *http.Request) {
+		// Only allow GET requests
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		filter := parseMessageQueryParams(r)
+		messages, total, err := messageStore.GetMessagesWithFilter(filter)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, MessageListResponse{
+				Success:  false,
+				Messages: []MessageListItem{},
+				Pagination: PaginationMetadata{
+					Page:       filter.Page,
+					Limit:      filter.Limit,
+					Total:      0,
+					TotalPages: 0,
+				},
+			})
+			return
+		}
+
+		totalPages := 0
+		if total > 0 {
+			totalPages = (total + filter.Limit - 1) / filter.Limit
+		}
+
+		writeJSON(w, http.StatusOK, MessageListResponse{
+			Success:  true,
+			Messages: messages,
+			Pagination: PaginationMetadata{
+				Page:       filter.Page,
+				Limit:      filter.Limit,
+				Total:      total,
+				TotalPages: totalPages,
+			},
+		})
+	})
+
+	// Handler for getting message details
+	http.HandleFunc("/api/message", func(w http.ResponseWriter, r *http.Request) {
+		// Only allow GET requests
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		// Parse query parameters
+		messageID := r.URL.Query().Get("message_id")
+		chatJID := r.URL.Query().Get("chat_jid")
+
+		// Validate parameters
+		if messageID == "" || chatJID == "" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(MessageDetailResponse{
+				Success: false,
+				Message: "message_id and chat_jid are required",
+			})
+			return
+		}
+
+		// Get message details from database
+		detail, err := messageStore.GetMessageDetail(messageID, chatJID)
+		if err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			if err == sql.ErrNoRows {
+				w.WriteHeader(http.StatusNotFound)
+				json.NewEncoder(w).Encode(MessageDetailResponse{
+					Success: false,
+					Message: "Message not found",
+				})
+			} else {
+				w.WriteHeader(http.StatusInternalServerError)
+				json.NewEncoder(w).Encode(MessageDetailResponse{
+					Success: false,
+					Message: fmt.Sprintf("Failed to retrieve message: %v", err),
+				})
+			}
+			return
+		}
+
+		// Try to get sender name from contacts
+		if !detail.IsFromMe {
+			// Parse the sender JID
+			if senderJID, err := types.ParseJID(detail.Sender); err == nil {
+				if contact, err := client.Store.Contacts.GetContact(context.Background(), senderJID); err == nil && contact.FullName != "" {
+					detail.SenderName = contact.FullName
+				} else {
+					detail.SenderName = detail.Sender
+				}
+			} else {
+				detail.SenderName = detail.Sender
+			}
+		} else {
+			detail.SenderName = "Me"
+		}
+
+		// Set response headers
+		w.Header().Set("Content-Type", "application/json")
+
+		// Send successful response
+		json.NewEncoder(w).Encode(detail)
+	})
+
+	// Handler for listing contacts with pagination, search, and sorting
+	http.HandleFunc("/api/contacts", func(w http.ResponseWriter, r *http.Request) {
+		// Only allow GET requests
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		// Parse query parameters
+		pageStr := r.URL.Query().Get("page")
+		limitStr := r.URL.Query().Get("limit")
+		search := r.URL.Query().Get("search")
+		phone := r.URL.Query().Get("phone")
+		sortBy := r.URL.Query().Get("sort_by")
+		sortOrder := r.URL.Query().Get("sort_order")
+
+		// Default values
+		page := 1
+		limit := 50
+
+		// Parse page parameter
+		if pageStr != "" {
+			if p, err := strconv.Atoi(pageStr); err == nil && p > 0 {
+				page = p
+			}
+		}
+
+		// Parse limit parameter
+		if limitStr != "" {
+			if l, err := strconv.Atoi(limitStr); err == nil && l > 0 && l <= 100 {
+				limit = l
+			}
+		}
+
+		// Default sort parameters
+		if sortBy == "" {
+			sortBy = "name"
+		}
+		if sortOrder == "" {
+			// Default order depends on sort type
+			if sortBy == "name" {
+				sortOrder = "asc"
+			} else {
+				sortOrder = "desc"
+			}
+		}
+
+		// Get all contacts with stats
+		allContacts, err := getAllContactsWithStats(client, messageStore)
+		if err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(ContactListResponse{
+				Success:  false,
+				Contacts: []ContactListItem{},
+				Pagination: PaginationMetadata{
+					Page:       page,
+					Limit:      limit,
+					Total:      0,
+					TotalPages: 0,
+				},
+			})
+			return
+		}
+
+		// Apply search filter (searches name, push name, phone)
+		filteredContacts := filterContacts(allContacts, search)
+
+		// Apply phone filter (searches only phone number)
+		filteredContacts = filterContactsByPhone(filteredContacts, phone)
+
+		// Apply sorting
+		sortContacts(filteredContacts, sortBy, sortOrder)
+
+		// Calculate pagination
+		total := len(filteredContacts)
+		totalPages := (total + limit - 1) / limit
+
+		// Apply pagination
+		paginatedContacts := paginateContacts(filteredContacts, page, limit)
+
+		// Set response headers
+		w.Header().Set("Content-Type", "application/json")
+
+		// Send successful response
+		json.NewEncoder(w).Encode(ContactListResponse{
+			Success:  true,
+			Contacts: paginatedContacts,
+			Pagination: PaginationMetadata{
+				Page:       page,
+				Limit:      limit,
+				Total:      total,
+				TotalPages: totalPages,
+			},
+		})
+	})
+
+	// Handler for getting individual contact details
+	http.HandleFunc("/api/contact", func(w http.ResponseWriter, r *http.Request) {
+		// Only allow GET requests
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		// Parse query parameters
+		jidStr := r.URL.Query().Get("jid")
+
+		// Validate parameters
+		if jidStr == "" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(ContactDetailResponse{
+				Success: false,
+				Message: "jid parameter is required",
+			})
+			return
+		}
+
+		// Parse JID
+		jid, err := types.ParseJID(jidStr)
+		if err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(ContactDetailResponse{
+				Success: false,
+				Message: fmt.Sprintf("Invalid JID format: %v", err),
+			})
+			return
+		}
+
+		// Get contact from WhatsApp
+		contact, err := client.Store.Contacts.GetContact(context.Background(), jid)
+		if err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			json.NewEncoder(w).Encode(ContactDetailResponse{
+				Success: false,
+				Message: "Contact not found",
+			})
+			return
+		}
+
+		// Get message stats
+		stats, err := messageStore.GetContactMessageStats(jidStr)
+		if err != nil {
+			// If no stats, use empty stats
+			stats = ContactMessageStats{}
+		}
+
+		// Build response
+		detail := ContactDetailResponse{
+			Success:      true,
+			JID:          jidStr,
+			PhoneNumber:  jid.User,
+			FullName:     contact.FullName,
+			FirstName:    contact.FirstName,
+			PushName:     contact.PushName,
+			BusinessName: contact.BusinessName,
+			MessageStats: stats,
+		}
+
+		// Set response headers
+		w.Header().Set("Content-Type", "application/json")
+
+		// Send successful response
+		json.NewEncoder(w).Encode(detail)
+	})
+
+	// Handler for triggering history sync
+	http.HandleFunc("/api/sync-history", func(w http.ResponseWriter, r *http.Request) {
+		// Only allow POST requests
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		// Defer panic recovery
+		defer func() {
+			if rec := recover(); rec != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusInternalServerError)
+				json.NewEncoder(w).Encode(map[string]interface{}{
+					"success": false,
+					"message": fmt.Sprintf("Panic during history sync: %v", rec),
+				})
+			}
+		}()
+
+		// Request history sync
+		err := requestHistorySync(client)
+
+		// Set response headers
+		w.Header().Set("Content-Type", "application/json")
+
+		if err != nil {
+			// Send error response
+			w.WriteHeader(http.StatusServiceUnavailable)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"success": false,
+				"message": fmt.Sprintf("Failed to request history sync: %v", err),
+			})
+			return
+		}
+
+		// Send successful response
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"success": true,
+			"message": "History sync requested. WhatsApp will send message history in the background. Check logs for progress.",
+		})
+	})
+
+	// Handler for authentication status API
+	http.HandleFunc("/api/auth-whatsapp/status", func(w http.ResponseWriter, r *http.Request) {
+		qrCode, authenticated := authState.GetState()
+		qrAge := authState.GetQRAge()
+
+		// WhatsApp QR codes typically expire after 60 seconds
+		estimatedExpiry := 60
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"authenticated":            authenticated,
+			"has_qr_code":              qrCode != "",
+			"qr_age_seconds":           qrAge,
+			"estimated_expiry_seconds": estimatedExpiry,
+		})
+	})
+
+	// Handler for QR code image
+	http.HandleFunc("/api/auth-whatsapp/qr.png", func(w http.ResponseWriter, r *http.Request) {
+		qrCode, authenticated := authState.GetState()
+
+		if authenticated {
+			http.Error(w, "Already authenticated", http.StatusGone)
+			return
+		}
+
+		if qrCode == "" {
+			http.Error(w, "No QR code available", http.StatusNotFound)
+			return
+		}
+
+		// Generate QR code image
+		png, err := qrcode.Encode(qrCode, qrcode.Medium, 256)
+		if err != nil {
+			http.Error(w, "Failed to generate QR code", http.StatusInternalServerError)
+			return
+		}
+
+		w.Header().Set("Content-Type", "image/png")
+		w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+		w.Write(png)
+	})
+
+	// Handler for refreshing QR code (triggers new QR generation)
+	http.HandleFunc("/api/auth-whatsapp/refresh", func(w http.ResponseWriter, r *http.Request) {
+		_, authenticated := authState.GetState()
+
+		// If already authenticated, no need to refresh
+		if authenticated {
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"success":       true,
+				"authenticated": true,
+				"message":       "Already authenticated",
+			})
+			return
+		}
+
+		// If not authenticated, disconnect and reconnect to get fresh QR code
+		if client.IsConnected() {
+			client.Disconnect()
+		}
+
+		startQRPairing(client, appLogger)
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"success": true,
+			"message": "QR code refresh triggered",
+		})
+	})
+
+	// Handler for authentication web UI
+	http.HandleFunc("/auth-whatsapp", func(w http.ResponseWriter, r *http.Request) {
+		html := `<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>WhatsApp Authentication</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 20px;
+        }
+        .container {
+            background: white;
+            border-radius: 20px;
+            padding: 40px;
+            box-shadow: 0 20px 60px rgba(0,0,0,0.3);
+            text-align: center;
+            max-width: 500px;
+            width: 100%;
+        }
+        h1 {
+            color: #333;
+            margin-bottom: 10px;
+            font-size: 28px;
+        }
+        .subtitle {
+            color: #666;
+            margin-bottom: 30px;
+            font-size: 14px;
+        }
+        #qr-container {
+            margin: 30px 0;
+            min-height: 280px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+        #qr-code {
+            border-radius: 10px;
+            box-shadow: 0 4px 15px rgba(0,0,0,0.1);
+        }
+        .timer-container {
+            margin: 15px 0;
+            display: none;
+        }
+        .timer-text {
+            font-size: 16px;
+            font-weight: 600;
+            color: #667eea;
+            margin-bottom: 8px;
+        }
+        .timer-text.expiring {
+            color: #f39c12;
+        }
+        .timer-text.expired {
+            color: #e74c3c;
+        }
+        .progress-bar {
+            width: 100%;
+            height: 8px;
+            background: #e0e0e0;
+            border-radius: 4px;
+            overflow: hidden;
+        }
+        .progress-fill {
+            height: 100%;
+            background: linear-gradient(90deg, #667eea, #764ba2);
+            transition: width 0.3s ease, background 0.3s ease;
+            border-radius: 4px;
+        }
+        .progress-fill.expiring {
+            background: linear-gradient(90deg, #f39c12, #e67e22);
+        }
+        .progress-fill.expired {
+            background: linear-gradient(90deg, #e74c3c, #c0392b);
+        }
+        .status {
+            padding: 15px;
+            border-radius: 10px;
+            margin-top: 20px;
+            font-weight: 500;
+        }
+        .status.waiting {
+            background: #fff3cd;
+            color: #856404;
+        }
+        .status.success {
+            background: #d4edda;
+            color: #155724;
+        }
+        .status.error {
+            background: #f8d7da;
+            color: #721c24;
+        }
+        .status.info {
+            background: #d1ecf1;
+            color: #0c5460;
+        }
+        .loading {
+            display: inline-block;
+            width: 20px;
+            height: 20px;
+            border: 3px solid #f3f3f3;
+            border-top: 3px solid #667eea;
+            border-radius: 50%;
+            animation: spin 1s linear infinite;
+            margin-right: 10px;
+        }
+        @keyframes spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+        .refresh-btn {
+            margin-top: 15px;
+            padding: 10px 20px;
+            background: #667eea;
+            color: white;
+            border: none;
+            border-radius: 8px;
+            font-size: 14px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: background 0.3s ease;
+            display: none;
+        }
+        .refresh-btn:hover {
+            background: #764ba2;
+        }
+        .refresh-btn:active {
+            transform: scale(0.98);
+        }
+        .instructions {
+            color: #666;
+            margin-top: 20px;
+            font-size: 14px;
+            line-height: 1.6;
+        }
+        .checkmark {
+            font-size: 64px;
+            color: #28a745;
+            animation: checkmark 0.5s ease-in-out;
+        }
+        @keyframes checkmark {
+            0% { transform: scale(0); }
+            50% { transform: scale(1.2); }
+            100% { transform: scale(1); }
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>🔐 WhatsApp Authentication</h1>
+        <p class="subtitle">Scan the QR code to connect your WhatsApp</p>
+
+        <div id="qr-container">
+            <div class="loading"></div>
+        </div>
+
+        <div class="timer-container" id="timer-container">
+            <div class="timer-text" id="timer-text">QR Code: 60s remaining</div>
+            <div class="progress-bar">
+                <div class="progress-fill" id="progress-fill" style="width: 100%"></div>
+            </div>
+        </div>
+
+        <button class="refresh-btn" id="refresh-btn" onclick="manualRefresh()">🔄 Refresh QR Code</button>
+
+        <div id="status" class="status waiting">
+            Waiting for QR code...
+        </div>
+
+        <div class="instructions">
+            <strong>How to scan:</strong><br>
+            1. Open WhatsApp on your phone<br>
+            2. Go to Settings → Linked Devices<br>
+            3. Tap "Link a Device"<br>
+            4. Point your camera at the QR code above
+        </div>
+    </div>
+
+    <script>
+        let lastState = null;
+        let timerInterval = null;
+
+        function updateTimer(qrAge, expiryTime) {
+            const timerContainer = document.getElementById('timer-container');
+            const timerText = document.getElementById('timer-text');
+            const progressFill = document.getElementById('progress-fill');
+            const refreshBtn = document.getElementById('refresh-btn');
+
+            const remaining = Math.max(0, expiryTime - qrAge);
+            const percentage = (remaining / expiryTime) * 100;
+
+            // Update timer text
+            if (remaining > 0) {
+                timerText.textContent = 'QR Code: ' + remaining + 's remaining';
+                timerContainer.style.display = 'block';
+                refreshBtn.style.display = 'none';
+            } else {
+                timerText.textContent = 'QR Code expired - Generating new one...';
+                timerContainer.style.display = 'block';
+                refreshBtn.style.display = 'inline-block';
+            }
+
+            // Update progress bar
+            progressFill.style.width = percentage + '%';
+
+            // Update colors based on time remaining
+            if (remaining <= 0) {
+                timerText.className = 'timer-text expired';
+                progressFill.className = 'progress-fill expired';
+            } else if (remaining <= 15) {
+                timerText.className = 'timer-text expiring';
+                progressFill.className = 'progress-fill expiring';
+            } else {
+                timerText.className = 'timer-text';
+                progressFill.className = 'progress-fill';
+            }
+        }
+
+        function startTimer(initialAge, expiryTime) {
+            // Clear existing timer
+            if (timerInterval) {
+                clearInterval(timerInterval);
+            }
+
+            let currentAge = initialAge;
+            updateTimer(currentAge, expiryTime);
+
+            // Update every second
+            timerInterval = setInterval(() => {
+                currentAge++;
+                updateTimer(currentAge, expiryTime);
+            }, 1000);
+        }
+
+        function stopTimer() {
+            if (timerInterval) {
+                clearInterval(timerInterval);
+                timerInterval = null;
+            }
+            document.getElementById('timer-container').style.display = 'none';
+            document.getElementById('refresh-btn').style.display = 'none';
+        }
+
+        async function manualRefresh() {
+            const statusDiv = document.getElementById('status');
+            statusDiv.className = 'status info';
+            statusDiv.textContent = '🔄 Refreshing QR code...';
+
+            try {
+                await fetch('/api/auth-whatsapp/refresh', { method: 'POST' });
+                stopTimer();
+                setTimeout(checkAuth, 500);
+            } catch (error) {
+                console.error('Error refreshing QR code:', error);
+                statusDiv.className = 'status error';
+                statusDiv.textContent = '⚠ Failed to refresh. Retrying...';
+                setTimeout(checkAuth, 2000);
+            }
+        }
+
+        async function checkAuth() {
+            try {
+                const response = await fetch('/api/auth-whatsapp/status');
+                const data = await response.json();
+
+                const statusDiv = document.getElementById('status');
+                const qrContainer = document.getElementById('qr-container');
+
+                if (data.authenticated) {
+                    if (lastState !== 'authenticated') {
+                        stopTimer();
+                        qrContainer.innerHTML = '<div class="checkmark">✓</div>';
+                        statusDiv.className = 'status success';
+                        statusDiv.textContent = '✓ Successfully authenticated!';
+                        lastState = 'authenticated';
+                    }
+                    // Stop checking after authentication
+                    return;
+                } else if (data.has_qr_code) {
+                    const qrAge = data.qr_age_seconds || 0;
+                    const expiryTime = data.estimated_expiry_seconds || 60;
+
+                    if (lastState !== 'has_qr') {
+                        qrContainer.innerHTML = '<img id="qr-code" src="/api/auth-whatsapp/qr.png?' + Date.now() + '" alt="QR Code">';
+                        lastState = 'has_qr';
+                    }
+
+                    // Update status message based on QR age
+                    if (qrAge >= expiryTime) {
+                        statusDiv.className = 'status info';
+                        statusDiv.textContent = '⏱️ QR code expired - New one generating...';
+                    } else if (qrAge >= expiryTime - 10) {
+                        statusDiv.className = 'status waiting';
+                        statusDiv.textContent = '⚡ QR code expiring soon - Scan quickly!';
+                    } else {
+                        statusDiv.className = 'status waiting';
+                        statusDiv.textContent = '📱 Scan the QR code with WhatsApp';
+                    }
+
+                    // Start/update timer
+                    if (!timerInterval) {
+                        startTimer(qrAge, expiryTime);
+                    }
+
+                    // Refresh QR code image
+                    const img = document.getElementById('qr-code');
+                    if (img) {
+                        img.src = '/api/auth-whatsapp/qr.png?' + Date.now();
+                    }
+                } else {
+                    if (lastState !== 'waiting') {
+                        stopTimer();
+                        qrContainer.innerHTML = '<div class="loading"></div>';
+                        statusDiv.className = 'status waiting';
+                        statusDiv.textContent = 'Generating fresh QR code...';
+                        lastState = 'waiting';
+                    }
+                }
+
+                // Check again in 2 seconds
+                setTimeout(checkAuth, 2000);
+            } catch (error) {
+                console.error('Error checking auth status:', error);
+                const statusDiv = document.getElementById('status');
+                stopTimer();
+                statusDiv.className = 'status error';
+                statusDiv.textContent = '⚠ Connection error. Retrying...';
+                setTimeout(checkAuth, 5000);
+            }
+        }
+
+        // Trigger QR code refresh on page load
+        async function init() {
+            try {
+                // Call refresh endpoint to get a fresh QR code
+                await fetch('/api/auth-whatsapp/refresh', { method: 'POST' });
+                // Wait a moment for the QR code to be generated
+                setTimeout(checkAuth, 500);
+            } catch (error) {
+                console.error('Error refreshing QR code:', error);
+                // Start checking anyway
+                checkAuth();
+            }
+        }
+
+        // Start initialization
+        init();
+    </script>
+</body>
+</html>`
+		w.Header().Set("Content-Type", "text/html")
+		w.Write([]byte(html))
+	})
+
+	registerWorkGroupHandlers(messageStore)
 
 	// Start the server
 	serverAddr := fmt.Sprintf(":%d", port)
@@ -789,6 +2368,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 func main() {
 	// Set up logger
 	logger := waLog.Stdout("Client", "INFO", true)
+	appLogger = logger
 	logger.Infof("Starting WhatsApp client...")
 
 	// Create database connection for storing session data
@@ -800,14 +2380,14 @@ func main() {
 		return
 	}
 
-	container, err := sqlstore.New("sqlite3", "file:store/whatsapp.db?_foreign_keys=on", dbLog)
+	container, err := sqlstore.New(context.Background(), "sqlite3", "file:store/whatsapp.db?_foreign_keys=on", dbLog)
 	if err != nil {
 		logger.Errorf("Failed to connect to database: %v", err)
 		return
 	}
 
 	// Get device store - This contains session information
-	deviceStore, err := container.GetFirstDevice()
+	deviceStore, err := container.GetFirstDevice(context.Background())
 	if err != nil {
 		if err == sql.ErrNoRows {
 			// No device exists, create one
@@ -834,22 +2414,79 @@ func main() {
 	}
 	defer messageStore.Close()
 
+	// Start REST API server early so the web UI is available for QR code scanning
+	startRESTServer(client, messageStore, 8080)
+
 	// Setup event handling for messages and history sync
 	client.AddEventHandler(func(evt interface{}) {
 		switch v := evt.(type) {
 		case *events.Message:
+			// Check if this is a protocol message response
+			if v.Message != nil && v.Message.ProtocolMessage != nil {
+				protoMsg := v.Message.ProtocolMessage
+				fmt.Printf("\n📨 PROTOCOL MESSAGE received from %s\n", v.Info.Sender)
+				fmt.Printf("Type: %v\n", protoMsg.GetType())
+
+				// Check for peer data operation response
+				if resp := protoMsg.GetPeerDataOperationRequestResponseMessage(); resp != nil {
+					fmt.Printf("🔍 PEER DATA OPERATION RESPONSE\n")
+					fmt.Printf("Request Type: %v\n", resp.GetPeerDataOperationRequestType())
+
+					// Iterate through results array
+					for _, result := range resp.GetPeerDataOperationResult() {
+						if fullHistResp := result.GetFullHistorySyncOnDemandRequestResponse(); fullHistResp != nil {
+							fmt.Printf("📊 FULL HISTORY SYNC RESPONSE:\n")
+							fmt.Printf("  Request ID: %s\n", fullHistResp.GetRequestMetadata().GetRequestID())
+							fmt.Printf("  Response Code: %v\n", fullHistResp.GetResponseCode())
+
+							switch fullHistResp.GetResponseCode() {
+							case 0:
+								fmt.Printf("  ✅ REQUEST_SUCCESS - History sync accepted!\n")
+							case 1:
+								fmt.Printf("  ⏱️  REQUEST_TIME_EXPIRED\n")
+							case 2:
+								fmt.Printf("  ❌ DECLINED_SHARING_HISTORY - User/phone declined\n")
+							case 3:
+								fmt.Printf("  ❌ GENERIC_ERROR\n")
+							case 4:
+								fmt.Printf("  ❌ ERROR_REQUEST_ON_NON_SMB_PRIMARY - Not a business account\n")
+							case 5:
+								fmt.Printf("  ❌ ERROR_HOSTED_DEVICE_NOT_CONNECTED - Phone not connected\n")
+							case 6:
+								fmt.Printf("  ❌ ERROR_HOSTED_DEVICE_LOGIN_TIME_NOT_SET\n")
+							}
+						}
+					}
+				}
+			}
+
 			// Process regular messages
 			handleMessage(client, messageStore, v, logger)
 
 		case *events.HistorySync:
+			fmt.Printf("\n🔄 HISTORY SYNC EVENT received!\n")
+			fmt.Printf("Conversations: %d\n", len(v.Data.Conversations))
+			fmt.Printf("Sync Type: %v\n", v.Data.GetSyncType())
 			// Process history sync events
 			handleHistorySync(client, messageStore, v, logger)
 
 		case *events.Connected:
 			logger.Infof("Connected to WhatsApp")
+			authState.SetAuthenticated()
 
 		case *events.LoggedOut:
 			logger.Warnf("Device logged out, please scan QR code to log in again")
+			authState.SetUnauthenticated()
+			go startQRPairing(client, logger)
+
+		case *events.ClientOutdated:
+			logger.Warnf("WhatsApp client outdated, please rebuild with latest whatsmeow")
+			authState.SetUnauthenticated()
+			client.Disconnect()
+
+		default:
+			// Log any other events for debugging
+			fmt.Printf("📩 Event: %T\n", evt)
 		}
 	})
 
@@ -858,55 +2495,36 @@ func main() {
 
 	// Connect to WhatsApp
 	if client.Store.ID == nil {
-		// No ID stored, this is a new client, need to pair with phone
-		qrChan, _ := client.GetQRChannel(context.Background())
-		err = client.Connect()
-		if err != nil {
-			logger.Errorf("Failed to connect: %v", err)
-			return
-		}
+		startQRPairing(client, logger)
 
-		// Print QR code for pairing with phone
-		for evt := range qrChan {
-			if evt.Event == "code" {
-				fmt.Println("\nScan this QR code with your WhatsApp app:")
-				qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
-			} else if evt.Event == "success" {
-				connected <- true
-				break
-			}
-		}
-
-		// Wait for connection
 		select {
 		case <-connected:
 			fmt.Println("\nSuccessfully connected and authenticated!")
 		case <-time.After(3 * time.Minute):
-			logger.Errorf("Timeout waiting for QR code scan")
-			return
+			logger.Warnf("Timeout waiting for QR code scan, REST API remains available for auth")
 		}
 	} else {
-		// Already logged in, just connect
 		err = client.Connect()
 		if err != nil {
-			logger.Errorf("Failed to connect: %v", err)
-			return
+			logger.Errorf("Failed to connect with existing session: %v", err)
+			startQRPairing(client, logger)
+		} else if client.IsConnected() {
+			authState.SetAuthenticated()
+			connected <- true
+		} else {
+			logger.Warnf("Existing session did not connect, starting QR pairing")
+			startQRPairing(client, logger)
 		}
-		connected <- true
 	}
 
 	// Wait a moment for connection to stabilize
 	time.Sleep(2 * time.Second)
 
-	if !client.IsConnected() {
-		logger.Errorf("Failed to establish stable connection")
-		return
+	if client.IsConnected() {
+		fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
+	} else {
+		fmt.Println("\n⚠ Not connected to WhatsApp. Open /auth-whatsapp to scan QR code.")
 	}
-
-	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
-
-	// Start REST API server
-	startRESTServer(client, messageStore, 8080)
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)
@@ -973,7 +2591,7 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 
 		// If we didn't get a name, try group info
 		if name == "" {
-			groupInfo, err := client.GetGroupInfo(jid)
+			groupInfo, err := client.GetGroupInfo(context.Background(), jid)
 			if err == nil && groupInfo.Name != "" {
 				name = groupInfo.Name
 			} else {
@@ -988,7 +2606,7 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 		logger.Infof("Getting name for contact: %s", chatJID)
 
 		// Just use contact info (full name)
-		contact, err := client.Store.Contacts.GetContact(jid)
+		contact, err := client.Store.Contacts.GetContact(context.Background(), jid)
 		if err == nil && contact.FullName != "" {
 			name = contact.FullName
 		} else if sender != "" {
@@ -1147,40 +2765,92 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 	fmt.Printf("History sync complete. Stored %d messages.\n", syncedCount)
 }
 
-// Request history sync from the server
-func requestHistorySync(client *whatsmeow.Client) {
-	if client == nil {
-		fmt.Println("Client is not initialized. Cannot request history sync.")
-		return
+// BuildFullHistorySyncRequest creates a full history sync request message
+func BuildFullHistorySyncRequest() *waE2E.Message {
+	// Generate a unique request ID
+	requestID := uuid.New().String()
+
+	// Create history sync config with generous limits
+	historySyncConfig := &waCompanionReg.DeviceProps_HistorySyncConfig{
+		FullSyncDaysLimit:     proto.Uint32(365),    // Sync last 365 days (1 year)
+		FullSyncSizeMbLimit:   proto.Uint32(10000),  // Max 10000MB (10GB)
+		StorageQuotaMb:        proto.Uint32(10000),  // Storage quota 10GB
+		RecentSyncDaysLimit:   proto.Uint32(90),     // Recent sync: 90 days
+		SupportCallLogHistory: proto.Bool(true),
+		SupportBotUserAgentChatHistory: proto.Bool(true),
+		SupportCagReactionsAndPolls: proto.Bool(true),
+		SupportBizHostedMsg: proto.Bool(true),
+		SupportHostedGroupMsg: proto.Bool(true),
+		SupportMessageAssociation: proto.Bool(true),
+		SupportGroupHistory: proto.Bool(true),
 	}
+
+	// Build the full history sync request
+	return &waE2E.Message{
+		ProtocolMessage: &waE2E.ProtocolMessage{
+			Type: waE2E.ProtocolMessage_PEER_DATA_OPERATION_REQUEST_MESSAGE.Enum(),
+			PeerDataOperationRequestMessage: &waE2E.PeerDataOperationRequestMessage{
+				PeerDataOperationRequestType: waE2E.PeerDataOperationRequestType_FULL_HISTORY_SYNC_ON_DEMAND.Enum(),
+				FullHistorySyncOnDemandRequest: &waE2E.PeerDataOperationRequestMessage_FullHistorySyncOnDemandRequest{
+					RequestMetadata: &waE2E.FullHistorySyncOnDemandRequestMetadata{
+						RequestID: proto.String(requestID),
+					},
+					HistorySyncConfig: historySyncConfig,
+				},
+			},
+		},
+	}
+}
+
+// Request history sync from the server
+func requestHistorySync(client *whatsmeow.Client) error {
+	fmt.Printf("requestHistorySync called with client: %p\n", client)
+
+	if client == nil {
+		return fmt.Errorf("client is not initialized")
+	}
+
+	fmt.Printf("Client is non-nil, checking connection status...\n")
 
 	if !client.IsConnected() {
-		fmt.Println("Client is not connected. Please ensure you are connected to WhatsApp first.")
-		return
+		return fmt.Errorf("client is not connected to WhatsApp")
 	}
+
+	fmt.Printf("Client is connected, checking store ID...\n")
 
 	if client.Store.ID == nil {
-		fmt.Println("Client is not logged in. Please scan the QR code first.")
-		return
+		return fmt.Errorf("client is not logged in")
 	}
 
-	// Build and send a history sync request
-	historyMsg := client.BuildHistorySyncRequest(nil, 100)
-	if historyMsg == nil {
-		fmt.Println("Failed to build history sync request.")
-		return
-	}
+	fmt.Printf("Building full history sync request...\n")
 
-	_, err := client.SendMessage(context.Background(), types.JID{
-		Server: "s.whatsapp.net",
-		User:   "status",
-	}, historyMsg)
+	// Build a full history sync request (not partial)
+	historyMsg := BuildFullHistorySyncRequest()
+	requestID := historyMsg.GetProtocolMessage().GetPeerDataOperationRequestMessage().GetFullHistorySyncOnDemandRequest().GetRequestMetadata().GetRequestID()
+
+	// Send to our own JID (primary device/phone)
+	ownJID := client.Store.ID.ToNonAD()
+
+	fmt.Printf("=== HISTORY SYNC DEBUG ===\n")
+	fmt.Printf("Request ID: %s\n", requestID)
+	fmt.Printf("Sending to: %s (own JID)\n", ownJID.String())
+	fmt.Printf("Store ID: %s\n", client.Store.ID.String())
+	fmt.Printf("Request Type: FULL_HISTORY_SYNC_ON_DEMAND\n")
+	fmt.Printf("Days Limit: 365 days\n")
+	fmt.Printf("Size Limit: 10000 MB\n")
+	fmt.Printf("========================\n")
+
+	_, err := client.SendMessage(context.Background(), ownJID, historyMsg)
 
 	if err != nil {
-		fmt.Printf("Failed to request history sync: %v\n", err)
-	} else {
-		fmt.Println("History sync requested. Waiting for server response...")
+		fmt.Printf("ERROR sending history sync: %v\n", err)
+		return fmt.Errorf("failed to send history sync request: %v", err)
 	}
+
+	fmt.Printf("✓ History sync request sent successfully at %s\n", time.Now().Format("15:04:05"))
+	fmt.Printf("⏳ Waiting for phone to respond with history...\n")
+	fmt.Printf("💡 Check your phone for WhatsApp notifications\n")
+	return nil
 }
 
 // analyzeOggOpus tries to extract duration and generate a simple waveform from an Ogg Opus file

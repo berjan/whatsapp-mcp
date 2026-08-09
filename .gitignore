@@ -1,3 +1,19 @@
+# Databases
 *.db
+
+# Config with secrets
 claude_desktop_config.json
+.env
+.env.local
+
+# Logs
 whatsapp.log
+
+# Claude Code local settings
+.claude/
+
+# Third-party dependency (vendored)
+whatsmeow/
+
+# Downloaded media
+store/
