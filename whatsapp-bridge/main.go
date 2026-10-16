@@ -1410,6 +1410,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		endpoints = append(endpoints, workGroupDiscoveryEndpoints()...)
 		endpoints = append(endpoints, profilePictureDiscoveryEndpoints()...)
 		endpoints = append(endpoints, chatDiscoveryEndpoints()...)
+		endpoints = append(endpoints, sendFileDiscoveryEndpoints()...)
 
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{
@@ -2378,6 +2379,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	registerWorkGroupHandlers(messageStore)
 	registerProfilePictureHandlers(client)
 	registerChatHandlers(client, messageStore)
+	registerSendFileHandlers(client, messageStore)
 
 	// Start the server
 	serverAddr := fmt.Sprintf(":%d", port)
