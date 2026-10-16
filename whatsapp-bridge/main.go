@@ -1019,7 +1019,10 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 		return false, "", "", "", fmt.Errorf("failed to create chat directory: %v", err)
 	}
 
-	// Generate a local path for the file
+	// Generate a local path for the file. The stored name is made from the time the
+	// message was stored, which many messages of one history sync share: the message id
+	// keeps each file apart (otherwise an existing file of another message is returned).
+	filename = messageID + "_" + filepath.Base(filename)
 	localPath = fmt.Sprintf("%s/%s", chatDir, filename)
 
 	// Get absolute path
