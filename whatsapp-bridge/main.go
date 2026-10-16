@@ -1095,13 +1095,9 @@ func extractDirectPathFromURL(url string) string {
 		return url // Return original URL if parsing fails
 	}
 
-	pathPart := parts[1]
-
-	// Remove query parameters
-	pathPart = strings.SplitN(pathPart, "?", 2)[0]
-
-	// Create proper direct path format
-	return "/" + pathPart
+	// Keep the query: it holds the signed parameters (oh, oe) WhatsApp checks, and
+	// whatsmeow appends "&hash=..." to the direct path. Without it every download is a 403.
+	return "/" + parts[1]
 }
 
 // getAllContactsWithStats fetches all contacts from WhatsApp and enriches them with message statistics
