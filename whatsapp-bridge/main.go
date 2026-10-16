@@ -509,14 +509,31 @@ func extractTextContent(msg *waProto.Message) string {
 		return extendedText.GetText()
 	}
 
-	// For now, we're ignoring non-text messages
+	// The text sent along with a photo, video or document
+	if img := msg.GetImageMessage(); img != nil {
+		return img.GetCaption()
+	} else if vid := msg.GetVideoMessage(); vid != nil {
+		return vid.GetCaption()
+	} else if doc := msg.GetDocumentMessage(); doc != nil {
+		return doc.GetCaption()
+	}
 	return ""
 }
 
 // SendMessageResponse represents the response for the send message API
 type SendMessageResponse struct {
-	Success bool   `json:"success"`
-	Message string `json:"message"`
+	Success   bool       `json:"success"`
+	Message   string     `json:"message"`
+	ID        string     `json:"id,omitempty"`
+	ChatJID   string     `json:"chat_jid,omitempty"`
+	Timestamp *time.Time `json:"timestamp,omitempty"`
+}
+
+// SentMessage is what WhatsApp gave back for a message we sent.
+type SentMessage struct {
+	ID        string
+	ChatJID   string
+	Timestamp time.Time
 }
 
 // SendMessageRequest represents the request body for the send message API
@@ -614,9 +631,9 @@ type ContactDetailResponse struct {
 }
 
 // Function to send a WhatsApp message
-func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string) (bool, string) {
+func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string) (bool, string, *SentMessage) {
 	if !client.IsConnected() {
-		return false, "Not connected to WhatsApp"
+		return false, "Not connected to WhatsApp", nil
 	}
 
 	// Create JID for recipient
@@ -630,7 +647,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		// Parse the JID string
 		recipientJID, err = types.ParseJID(recipient)
 		if err != nil {
-			return false, fmt.Sprintf("Error parsing JID: %v", err)
+			return false, fmt.Sprintf("Error parsing JID: %v", err), nil
 		}
 	} else {
 		// Create JID from phone number
@@ -647,7 +664,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		// Read media file
 		mediaData, err := os.ReadFile(mediaPath)
 		if err != nil {
-			return false, fmt.Sprintf("Error reading media file: %v", err)
+			return false, fmt.Sprintf("Error reading media file: %v", err), nil
 		}
 
 		// Determine media type and mime type based on file extension
@@ -696,7 +713,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		// Upload media to WhatsApp servers
 		resp, err := client.Upload(context.Background(), mediaData, mediaType)
 		if err != nil {
-			return false, fmt.Sprintf("Error uploading media: %v", err)
+			return false, fmt.Sprintf("Error uploading media: %v", err), nil
 		}
 
 		fmt.Println("Media uploaded", resp)
@@ -726,7 +743,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 					seconds = analyzedSeconds
 					waveform = analyzedWaveform
 				} else {
-					return false, fmt.Sprintf("Failed to analyze Ogg Opus file: %v", err)
+					return false, fmt.Sprintf("Failed to analyze Ogg Opus file: %v", err), nil
 				}
 			} else {
 				fmt.Printf("Not an Ogg Opus file: %s\n", mimeType)
@@ -773,13 +790,13 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 	}
 
 	// Send message
-	_, err = client.SendMessage(context.Background(), recipientJID, msg)
+	resp, err := client.SendMessage(context.Background(), recipientJID, msg)
 
 	if err != nil {
-		return false, fmt.Sprintf("Error sending message: %v", err)
+		return false, fmt.Sprintf("Error sending message: %v", err), nil
 	}
 
-	return true, fmt.Sprintf("Message sent to %s", recipient)
+	return true, fmt.Sprintf("Message sent to %s", recipient), &SentMessage{ID: resp.ID, ChatJID: recipientJID.String(), Timestamp: resp.Timestamp}
 }
 
 // Extract media info from a message
@@ -1393,6 +1410,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 
 		endpoints = append(endpoints, workGroupDiscoveryEndpoints()...)
 		endpoints = append(endpoints, profilePictureDiscoveryEndpoints()...)
+		endpoints = append(endpoints, chatDiscoveryEndpoints()...)
 
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{
@@ -1431,8 +1449,17 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		fmt.Println("Received request to send message", req.Message, req.MediaPath)
 
 		// Send the message
-		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath)
+		success, message, sent := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath)
 		fmt.Println("Message sent", success, message)
+		response := SendMessageResponse{Success: success, Message: message}
+		if sent != nil {
+			response.ID, response.ChatJID, response.Timestamp = sent.ID, sent.ChatJID, &sent.Timestamp
+			if req.MediaPath == "" && client.Store.ID != nil {
+				if err := messageStore.storeSentMessage(sent.ChatJID, client.Store.ID.User, sent.ID, req.Message, sent.Timestamp); err != nil {
+					fmt.Println("Failed to store sent message:", err)
+				}
+			}
+		}
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
 
@@ -1442,10 +1469,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		}
 
 		// Send response
-		json.NewEncoder(w).Encode(SendMessageResponse{
-			Success: success,
-			Message: message,
-		})
+		json.NewEncoder(w).Encode(response)
 	})
 
 	// Handler for downloading media
@@ -2354,6 +2378,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 
 	registerWorkGroupHandlers(messageStore)
 	registerProfilePictureHandlers(client)
+	registerChatHandlers(client, messageStore)
 
 	// Start the server
 	serverAddr := fmt.Sprintf(":%d", port)

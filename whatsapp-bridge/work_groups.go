@@ -305,8 +305,11 @@ func parseMessageQueryParams(r *http.Request) MessageFilter {
 		}
 	}
 
-	if chatJID := strings.TrimSpace(r.URL.Query().Get("chat_jid")); chatJID != "" {
-		filter.ChatJIDs = []string{chatJID}
+	// One chat, or several separated by commas (one person can have a phone and a @lid chat)
+	for _, chatJID := range strings.Split(r.URL.Query().Get("chat_jid"), ",") {
+		if chatJID = strings.TrimSpace(chatJID); chatJID != "" {
+			filter.ChatJIDs = append(filter.ChatJIDs, chatJID)
+		}
 	}
 
 	if sinceStr := strings.TrimSpace(r.URL.Query().Get("since")); sinceStr != "" {
