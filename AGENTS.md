@@ -111,6 +111,7 @@ GET /api/work/ib/search?q=api+account&limit=10
 GET /api/messages?chat_jid=...&limit=50&q=searchterm
 GET /api/contacts
 GET /api/message?message_id=...&chat_jid=...
+GET /api/profile-picture?phone=+31612345678   # or jid=; preview=1, existing_id=
 ```
 
 ## Key source files

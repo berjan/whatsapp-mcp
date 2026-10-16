@@ -1392,6 +1392,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		}
 
 		endpoints = append(endpoints, workGroupDiscoveryEndpoints()...)
+		endpoints = append(endpoints, profilePictureDiscoveryEndpoints()...)
 
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{
@@ -2352,6 +2353,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	})
 
 	registerWorkGroupHandlers(messageStore)
+	registerProfilePictureHandlers(client)
 
 	// Start the server
 	serverAddr := fmt.Sprintf(":%d", port)
