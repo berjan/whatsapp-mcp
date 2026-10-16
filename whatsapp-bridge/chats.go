@@ -85,16 +85,24 @@ func (store *MessageStore) listDirectChats() ([]ChatListItem, error) {
 	return chats, rows.Err()
 }
 
-// storeSentMessage keeps a message sent through /api/send, which WhatsApp does not echo
-// back as an event, so it shows up in the history like one sent from the phone.
-func (store *MessageStore) storeSentMessage(chatJID, sender, id, content string, timestamp time.Time) error {
-	if _, err := store.db.Exec("INSERT OR IGNORE INTO chats (jid, name, last_message_time) VALUES (?, '', ?)", chatJID, timestamp); err != nil {
+// SentMedia is the uploaded file of a sent photo (empty for a text message).
+type SentMedia struct {
+	Type, Filename, URL                 string
+	MediaKey, FileSHA256, FileEncSHA256 []byte
+	FileLength                          uint64
+}
+
+// storeSentMessage keeps a message we sent, which WhatsApp does not echo back as an
+// event, so it shows up in the history like one sent from the phone.
+func (store *MessageStore) storeSentMessage(sent *SentMessage, sender, content string, media SentMedia) error {
+	if _, err := store.db.Exec("INSERT OR IGNORE INTO chats (jid, name, last_message_time) VALUES (?, '', ?)", sent.ChatJID, sent.Timestamp); err != nil {
 		return err
 	}
-	if _, err := store.db.Exec("UPDATE chats SET last_message_time = ? WHERE jid = ? AND (last_message_time IS NULL OR last_message_time < ?)", timestamp, chatJID, timestamp); err != nil {
+	if _, err := store.db.Exec("UPDATE chats SET last_message_time = ? WHERE jid = ? AND (last_message_time IS NULL OR last_message_time < ?)", sent.Timestamp, sent.ChatJID, sent.Timestamp); err != nil {
 		return err
 	}
-	return store.StoreMessage(id, chatJID, sender, content, timestamp, true, "", "", "", nil, nil, nil, 0)
+	return store.StoreMessage(sent.ID, sent.ChatJID, sender, content, sent.Timestamp, true,
+		media.Type, media.Filename, media.URL, media.MediaKey, media.FileSHA256, media.FileEncSHA256, media.FileLength)
 }
 
 func registerChatHandlers(client *whatsmeow.Client, messageStore *MessageStore) {

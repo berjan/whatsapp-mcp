@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
@@ -18,16 +17,7 @@ import (
 // Largest photo WhatsApp takes as a photo.
 const maxImageBytes = 16 << 20
 
-// SendFileResponse is the answer of /api/send-file.
-type SendFileResponse struct {
-	Success   bool       `json:"success"`
-	Message   string     `json:"message"`
-	ID        string     `json:"id,omitempty"`
-	ChatJID   string     `json:"chat_jid,omitempty"`
-	Timestamp *time.Time `json:"timestamp,omitempty"`
-}
-
-func recipientJID(recipient string) (types.JID, error) {
+func parseRecipient(recipient string) (types.JID, error) {
 	if strings.Contains(recipient, "@") {
 		return types.ParseJID(recipient)
 	}
@@ -41,7 +31,7 @@ func sendImage(client *whatsmeow.Client, messageStore *MessageStore, recipient, 
 	if !client.IsConnected() {
 		return nil, fmt.Errorf("not connected to WhatsApp")
 	}
-	jid, err := recipientJID(recipient)
+	jid, err := parseRecipient(recipient)
 	if err != nil {
 		return nil, fmt.Errorf("invalid recipient: %v", err)
 	}
@@ -73,16 +63,10 @@ func sendImage(client *whatsmeow.Client, messageStore *MessageStore, recipient, 
 	}
 	sent := &SentMessage{ID: resp.ID, ChatJID: jid.String(), Timestamp: resp.Timestamp}
 
-	// Keep it in the history like a photo sent from the phone (WhatsApp does not echo it).
 	if client.Store.ID != nil {
-		if _, err := messageStore.db.Exec("INSERT OR IGNORE INTO chats (jid, name, last_message_time) VALUES (?, '', ?)", sent.ChatJID, sent.Timestamp); err != nil {
-			fmt.Println("Failed to store chat of sent photo:", err)
-		}
-		if _, err := messageStore.db.Exec("UPDATE chats SET last_message_time = ? WHERE jid = ? AND (last_message_time IS NULL OR last_message_time < ?)", sent.Timestamp, sent.ChatJID, sent.Timestamp); err != nil {
-			fmt.Println("Failed to update chat of sent photo:", err)
-		}
-		if err := messageStore.StoreMessage(sent.ID, sent.ChatJID, client.Store.ID.User, caption, sent.Timestamp, true,
-			"image", filename, upload.URL, upload.MediaKey, upload.FileSHA256, upload.FileEncSHA256, upload.FileLength); err != nil {
+		media := SentMedia{Type: "image", Filename: filename, URL: upload.URL, MediaKey: upload.MediaKey,
+			FileSHA256: upload.FileSHA256, FileEncSHA256: upload.FileEncSHA256, FileLength: upload.FileLength}
+		if err := messageStore.storeSentMessage(sent, client.Store.ID.User, caption, media); err != nil {
 			fmt.Println("Failed to store sent photo:", err)
 		}
 	}
@@ -94,35 +78,35 @@ func registerSendFileHandlers(client *whatsmeow.Client, messageStore *MessageSto
 	// JPEG), width and height. For now only photos (image/jpeg, image/png, image/webp).
 	http.HandleFunc("/api/send-file", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
-			writeJSON(w, http.StatusMethodNotAllowed, SendFileResponse{Message: "Method not allowed"})
+			writeJSON(w, http.StatusMethodNotAllowed, SendMessageResponse{Message: "Method not allowed"})
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, maxImageBytes+(1<<20))
 		if err := r.ParseMultipartForm(4 << 20); err != nil {
-			writeJSON(w, http.StatusBadRequest, SendFileResponse{Message: fmt.Sprintf("Invalid form (too big?): %v", err)})
+			writeJSON(w, http.StatusBadRequest, SendMessageResponse{Message: fmt.Sprintf("Invalid form (too big?): %v", err)})
 			return
 		}
 		recipient := strings.TrimSpace(r.FormValue("recipient"))
 		if recipient == "" {
-			writeJSON(w, http.StatusBadRequest, SendFileResponse{Message: "recipient is required"})
+			writeJSON(w, http.StatusBadRequest, SendMessageResponse{Message: "recipient is required"})
 			return
 		}
 		file, header, err := r.FormFile("file")
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, SendFileResponse{Message: "file is required"})
+			writeJSON(w, http.StatusBadRequest, SendMessageResponse{Message: "file is required"})
 			return
 		}
 		defer file.Close()
 		data, err := io.ReadAll(file)
 		if err != nil || len(data) == 0 {
-			writeJSON(w, http.StatusBadRequest, SendFileResponse{Message: "file could not be read"})
+			writeJSON(w, http.StatusBadRequest, SendMessageResponse{Message: "file could not be read"})
 			return
 		}
 		mimeType := http.DetectContentType(data)
 		switch mimeType {
 		case "image/jpeg", "image/png", "image/webp":
 		default:
-			writeJSON(w, http.StatusBadRequest, SendFileResponse{Message: "only photos (JPEG, PNG, WebP) for now, not " + mimeType})
+			writeJSON(w, http.StatusBadRequest, SendMessageResponse{Message: "only photos (JPEG, PNG, WebP) for now, not " + mimeType})
 			return
 		}
 		var thumbnail []byte
@@ -137,10 +121,10 @@ func registerSendFileHandlers(client *whatsmeow.Client, messageStore *MessageSto
 		sent, err := sendImage(client, messageStore, recipient, r.FormValue("caption"), mimeType, data, thumbnail,
 			uint32(width), uint32(height), header.Filename)
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, SendFileResponse{Message: err.Error()})
+			writeJSON(w, http.StatusInternalServerError, SendMessageResponse{Message: err.Error()})
 			return
 		}
-		writeJSON(w, http.StatusOK, SendFileResponse{Success: true, Message: "Photo sent to " + recipient,
+		writeJSON(w, http.StatusOK, SendMessageResponse{Success: true, Message: "Photo sent to " + recipient,
 			ID: sent.ID, ChatJID: sent.ChatJID, Timestamp: &sent.Timestamp})
 	})
 }

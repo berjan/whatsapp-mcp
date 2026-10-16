@@ -117,15 +117,7 @@ func (store *MessageStore) getGroupStats(chatJID string) (int, *time.Time, error
 	}
 
 	if lastMessageStr.Valid && lastMessageStr.String != "" {
-		for _, layout := range []string{
-			time.RFC3339,
-			"2006-01-02 15:04:05-07:00",
-			"2006-01-02 15:04:05Z07:00",
-		} {
-			if t, parseErr := time.Parse(layout, lastMessageStr.String); parseErr == nil {
-				return count, &t, nil
-			}
-		}
+		return count, parseStoredTime(lastMessageStr.String), nil
 	}
 
 	return count, nil, nil

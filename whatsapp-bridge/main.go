@@ -182,6 +182,9 @@ func NewMessageStore() (*MessageStore, error) {
 			PRIMARY KEY (id, chat_jid),
 			FOREIGN KEY (chat_jid) REFERENCES chats(jid)
 		);
+
+		-- Messages of a chat by time: /api/messages?chat_jid= and /api/chats.
+		CREATE INDEX IF NOT EXISTS messages_chat_time ON messages (chat_jid, timestamp);
 	`)
 	if err != nil {
 		db.Close()
@@ -636,25 +639,9 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		return false, "Not connected to WhatsApp", nil
 	}
 
-	// Create JID for recipient
-	var recipientJID types.JID
-	var err error
-
-	// Check if recipient is a JID
-	isJID := strings.Contains(recipient, "@")
-
-	if isJID {
-		// Parse the JID string
-		recipientJID, err = types.ParseJID(recipient)
-		if err != nil {
-			return false, fmt.Sprintf("Error parsing JID: %v", err), nil
-		}
-	} else {
-		// Create JID from phone number
-		recipientJID = types.JID{
-			User:   recipient,
-			Server: "s.whatsapp.net", // For personal chats
-		}
+	recipientJID, err := parseRecipient(recipient)
+	if err != nil {
+		return false, fmt.Sprintf("Error parsing JID: %v", err), nil
 	}
 
 	msg := &waProto.Message{}
@@ -1455,7 +1442,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		if sent != nil {
 			response.ID, response.ChatJID, response.Timestamp = sent.ID, sent.ChatJID, &sent.Timestamp
 			if req.MediaPath == "" && client.Store.ID != nil {
-				if err := messageStore.storeSentMessage(sent.ChatJID, client.Store.ID.User, sent.ID, req.Message, sent.Timestamp); err != nil {
+				if err := messageStore.storeSentMessage(sent, client.Store.ID.User, req.Message, SentMedia{}); err != nil {
 					fmt.Println("Failed to store sent message:", err)
 				}
 			}
