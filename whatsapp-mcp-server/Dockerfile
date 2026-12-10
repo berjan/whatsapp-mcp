@@ -32,7 +32,7 @@ RUN chown -R appuser:appuser /app && \
     mkdir -p /home/appuser/.local/bin && \
     cp /root/.local/bin/uv /home/appuser/.local/bin/ && \
     cp /root/.local/bin/uvx /home/appuser/.local/bin/ && \
-    chown -R appuser:appuser /home/appuser/.local
+    chown -R appuser:appuser /home/appuser
 
 # Switch to non-root user
 USER appuser
