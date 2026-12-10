@@ -792,22 +792,51 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 		return "", "", "", nil, nil, nil, 0
 	}
 
+	if eph := msg.GetEphemeralMessage(); eph != nil {
+		return extractMediaInfo(eph.GetMessage())
+	}
+	if vo := msg.GetViewOnceMessage(); vo != nil {
+		return extractMediaInfo(vo.GetMessage())
+	}
+	if vo2 := msg.GetViewOnceMessageV2(); vo2 != nil {
+		return extractMediaInfo(vo2.GetMessage())
+	}
+	if dsm := msg.GetDeviceSentMessage(); dsm != nil {
+		return extractMediaInfo(dsm.GetMessage())
+	}
+	if dwc := msg.GetDocumentWithCaptionMessage(); dwc != nil {
+		return extractMediaInfo(dwc.GetMessage())
+	}
+	if acm := msg.GetAssociatedChildMessage(); acm != nil {
+		return extractMediaInfo(acm.GetMessage())
+	}
+
+	mediaURL := func(u, directPath string) string {
+		if u != "" {
+			return u
+		}
+		if directPath != "" {
+			return "https://mmg.whatsapp.net" + directPath
+		}
+		return ""
+	}
+
 	// Check for image message
 	if img := msg.GetImageMessage(); img != nil {
 		return "image", "image_" + time.Now().Format("20060102_150405") + ".jpg",
-			img.GetURL(), img.GetMediaKey(), img.GetFileSHA256(), img.GetFileEncSHA256(), img.GetFileLength()
+			mediaURL(img.GetURL(), img.GetDirectPath()), img.GetMediaKey(), img.GetFileSHA256(), img.GetFileEncSHA256(), img.GetFileLength()
 	}
 
 	// Check for video message
 	if vid := msg.GetVideoMessage(); vid != nil {
 		return "video", "video_" + time.Now().Format("20060102_150405") + ".mp4",
-			vid.GetURL(), vid.GetMediaKey(), vid.GetFileSHA256(), vid.GetFileEncSHA256(), vid.GetFileLength()
+			mediaURL(vid.GetURL(), vid.GetDirectPath()), vid.GetMediaKey(), vid.GetFileSHA256(), vid.GetFileEncSHA256(), vid.GetFileLength()
 	}
 
 	// Check for audio message
 	if aud := msg.GetAudioMessage(); aud != nil {
 		return "audio", "audio_" + time.Now().Format("20060102_150405") + ".ogg",
-			aud.GetURL(), aud.GetMediaKey(), aud.GetFileSHA256(), aud.GetFileEncSHA256(), aud.GetFileLength()
+			mediaURL(aud.GetURL(), aud.GetDirectPath()), aud.GetMediaKey(), aud.GetFileSHA256(), aud.GetFileEncSHA256(), aud.GetFileLength()
 	}
 
 	// Check for document message
@@ -817,7 +846,7 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 			filename = "document_" + time.Now().Format("20060102_150405")
 		}
 		return "document", filename,
-			doc.GetURL(), doc.GetMediaKey(), doc.GetFileSHA256(), doc.GetFileEncSHA256(), doc.GetFileLength()
+			mediaURL(doc.GetURL(), doc.GetDirectPath()), doc.GetMediaKey(), doc.GetFileSHA256(), doc.GetFileEncSHA256(), doc.GetFileLength()
 	}
 
 	return "", "", "", nil, nil, nil, 0
@@ -1059,8 +1088,8 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 		MediaType:     waMediaType,
 	}
 
-	// Download the media using whatsmeow client
-	mediaData, err := client.Download(context.Background(), downloader)
+	// Download the media using whatsmeow client, falling back to phone media retry on expired URLs
+	mediaData, err := downloadWithMediaRetry(context.Background(), client, messageStore, messageID, chatJID, downloader)
 	if err != nil {
 		return false, "", "", "", fmt.Errorf("failed to download media: %v", err)
 	}
@@ -2367,6 +2396,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	registerProfilePictureHandlers(client)
 	registerChatHandlers(client, messageStore)
 	registerSendFileHandlers(client, messageStore)
+	registerHistoryAndMediaHandlers(client, messageStore)
 
 	// Start the server
 	serverAddr := fmt.Sprintf(":%d", port)
@@ -2484,6 +2514,10 @@ func main() {
 			fmt.Printf("Sync Type: %v\n", v.Data.GetSyncType())
 			// Process history sync events
 			handleHistorySync(client, messageStore, v, logger)
+
+		case *events.MediaRetry:
+			fmt.Printf("🔁 MediaRetry event received for message %s (error=%v)\n", v.MessageID, v.Error)
+			defaultMediaRetryHub.Deliver(v)
 
 		case *events.Connected:
 			logger.Infof("Connected to WhatsApp")
@@ -2663,6 +2697,8 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 
 		// Process messages
 		messages := conversation.Messages
+		fmt.Printf("History sync conversation %s (%s): %d messages (end_of_history=%v, end_type=%v, unread=%d)\n",
+			chatJID, name, len(messages), conversation.GetEndOfHistoryTransfer(), conversation.GetEndOfHistoryTransferType(), conversation.GetUnreadCount())
 		if len(messages) > 0 {
 			// Update chat with latest message timestamp
 			latestMsg := messages[0]
