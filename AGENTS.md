@@ -93,6 +93,8 @@ Shared query params: `limit`, `page`, `since`, `before`, `q`
 | `seudamgo-api` | Seudamgo - API | Ferry operator API integration |
 | `portal-questions` | Island Bookings portal questions | Trailing space in WA name — use slug or JID |
 | `calendar-api` | Calender API getaway | Typo "Calender" in WA name — use slug or JID |
+| `bw-gili-api` | BW Gili Bookings API | Ferry operator API integration |
+| `awm-viaferry` | AWM x Viaferry | |
 
 Group status values: `ok`, `not_found`, `no_messages`, `error`.
 

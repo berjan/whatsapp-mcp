@@ -17,3 +17,11 @@ profiles:
       - slug: calendar-api
         name: Calender API getaway
         jid: 120363400000605481@g.us
+
+      - slug: bw-gili-api
+        name: BW Gili Bookings API
+        jid: 6287860598929-1555996146@g.us
+
+      - slug: awm-viaferry
+        name: AWM x Viaferry
+        jid: 120363430251910552@g.us
